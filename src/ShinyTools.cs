@@ -6,6 +6,7 @@
 //   - Inventory browser with search, filters, sorting and big item details
 //   - Trade value estimates (rules you can edit) instead of Steam's 0.03 floor
 //   - Try items on, save full outfits and switch outfits from any lobby (F7)
+//   - Drip Inspector: what every player in the lobby wears and what it is worth (F8)
 //   - Crate and collection stats
 //   - Built-in fix for shiny values on PCs that use a comma for decimals
 // ============================================================================
@@ -33,6 +34,9 @@ using ItemSlot = MonoBehaviourPublicIPointerEnterHandlerIEventSystemHandlerIPoin
 using Tooltip = MonoBehaviourPublicRebaTrliTeTrlinataTeUnique;
 using CrateOpener = MonoBehaviourPublicGacrgrGaTrhiObsfSkreUnique;
 using PlayerCos = MonoBehaviourPublicSkhafaSkshtobaSkMeMaUnique;
+using PlayerWindow = MonoBehaviourPublicTrwiReGakibaGaTeplmuUnique;
+using PlayerList = MonoBehaviourPublicGapaTrconaGaDi2UIObUnique;
+using SteamMgr = MonoBehaviourPublicObInUIgaStCSBoStcuCSUnique;
 using ItemUtils = MonoBehaviourPublicStStStStStStStStStStUnique;
 using ItemType = CosmeticItem.EnumNPublicSealedvaNoHaFaHaShOtBoToBaUnique;
 using Props = Il2CppSystem.Collections.Generic.Dictionary<string, string>;
@@ -44,13 +48,13 @@ namespace ShinyTools
     {
         public const string Guid = "ricki666.shinytools";
         public const string Name = "ShinyTools";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string Author = "Ricki666";
 
         internal static ManualLogSource L;
         internal static string DataDir;
 
-        internal static ConfigEntry<KeyCode> PanelKey, PreviewKey, ResetKey, OutfitKey;
+        internal static ConfigEntry<KeyCode> PanelKey, PreviewKey, ResetKey, OutfitKey, DripKey;
         internal static ConfigEntry<bool> PricesEnabled, FixDecimals;
         internal static ConfigEntry<int> Currency, PriceCacheHours;
 
@@ -62,6 +66,7 @@ namespace ShinyTools
 
             PanelKey = Config.Bind("Keys", "InventoryKey", KeyCode.F6, "Open ShinyTools while the inventory is open");
             OutfitKey = Config.Bind("Keys", "OutfitMenuKey", KeyCode.F7, "Quick outfit menu (menu and lobbies)");
+            DripKey = Config.Bind("Keys", "DripInspectorKey", KeyCode.F8, "See what everyone in the lobby is wearing and what it is worth");
             PreviewKey = Config.Bind("Keys", "TryOnKey", KeyCode.P, "Try on the hovered / selected item");
             ResetKey = Config.Bind("Keys", "ResetPreviewKey", KeyCode.R, "Go back to your equipped outfit");
             PricesEnabled = Config.Bind("Market", "ShowSteamListings", true, "Look up the Steam Market listing of the selected item");
@@ -78,9 +83,13 @@ namespace ShinyTools
 
             ClassInjector.RegisterTypeInIl2Cpp<ShinyBehaviour>();
             AddComponent<ShinyBehaviour>();
+            ClassInjector.RegisterTypeInIl2Cpp<DripBehaviour>();
+            AddComponent<DripBehaviour>();
             new Harmony(Guid).PatchAll(typeof(Patches));
+            try { new Harmony(Guid + ".drip").PatchAll(typeof(DripPatches)); }
+            catch (Exception e) { Log.LogWarning("player list click not available: " + e.Message); }
 
-            Log.LogInfo("ShinyTools " + Version + " by " + Author + " - inventory: " + PanelKey.Value + ", outfits: " + OutfitKey.Value);
+            Log.LogInfo("ShinyTools " + Version + " by " + Author + " - inventory: " + PanelKey.Value + ", outfits: " + OutfitKey.Value + ", drip: " + DripKey.Value);
         }
     }
 
@@ -1326,6 +1335,18 @@ Party Hat = 0.5-2
         static void CrateOpened(CosmeticItem __0, Props __2) { CrateStats.Record(__0, __2); Model.Dirty = true; }
     }
 
+    /// Clicking a player in the game's player list also opens their drip. Patched on its own, so a
+    /// problem here can never take the inventory patches down.
+    internal static class DripPatches
+    {
+        [HarmonyPostfix, HarmonyPatch(typeof(PlayerWindow), nameof(PlayerWindow.SetPlayer))]
+        static void PlayerPicked(ulong __0, Vector3 __2)
+        {
+            try { DripBehaviour.Inspect(__0, __2); }
+            catch (Exception e) { Plugin.L.LogWarning("drip: " + e.Message); }
+        }
+    }
+
     internal static class Inspector
     {
         public static string Build(CosmeticItem item, Props props)
@@ -1480,6 +1501,8 @@ Party Hat = 0.5-2
 
         const float S1080 = 1080f;
 
+        internal static bool Busy => open || quick;
+
         static bool InventoryOpen()
         {
             var ui = InvUI.Instance;
@@ -1535,7 +1558,7 @@ Party Hat = 0.5-2
 
             try
             {
-                if (!typing && Input.GetKeyDown(Plugin.OutfitKey.Value) && !open) ToggleQuick();
+                if (!typing && Input.GetKeyDown(Plugin.OutfitKey.Value) && !open && !DripBehaviour.PanelOpen) ToggleQuick();
                 if (quick)
                 {
                     try { Cursor.lockState = CursorLockMode.None; Cursor.visible = true; } catch { }
@@ -2258,6 +2281,351 @@ Party Hat = 0.5-2
                 GUI.Label(new Rect(x + w - 70, y, 70, 24), n.ToString(), Ui.Txt);
                 y += 30;
             }
+        }
+    }
+}
+
+
+namespace ShinyTools
+{
+    // ------------------------------------------------------------------ drip inspector (what other players wear)
+    internal class Drip
+    {
+        public ulong Id;
+        public string Name = "?";
+        public bool Me;
+        public bool Known;              // the game already received this player's items
+        public readonly List<Entry> Pieces = new List<Entry>();
+        public double Lo, Hi;
+        public float BestShiny = -1;
+        public int Shinies;
+        public double Mid => (Lo + Hi) / 2;
+        public string Text => new Estimate { Lo = Lo, Hi = Hi }.Text;
+    }
+
+    internal static class Drips
+    {
+        public static List<Drip> Lobby = new List<Drip>();
+        public static bool InLobby;
+
+        public static ulong MyId { get { try { return SteamworksNative.SteamUser.GetSteamID().m_SteamID; } catch { return 0; } } }
+
+        /// Everyone in the lobby, best drip first.
+        public static void Refresh()
+        {
+            var ids = new List<ulong>();
+            InLobby = false;
+            try
+            {
+                var sm = SteamMgr.Instance;
+                if (sm != null && sm.currentLobby.m_SteamID != 0)
+                {
+                    int n = SteamworksNative.SteamMatchmaking.GetNumLobbyMembers(sm.currentLobby);
+                    for (int i = 0; i < n; i++)
+                    {
+                        ulong id = SteamworksNative.SteamMatchmaking.GetLobbyMemberByIndex(sm.currentLobby, i).m_SteamID;
+                        if (id != 0 && !ids.Contains(id)) ids.Add(id);
+                    }
+                    InLobby = n > 0;
+                }
+            }
+            catch (Exception e) { Plugin.L.LogWarning("drip lobby: " + e.Message); }
+            ulong me = MyId;
+            if (me != 0 && !ids.Contains(me)) ids.Add(me);
+            Lobby = ids.Select(Of).OrderByDescending(d => d.Mid).ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public static Drip Of(ulong id)
+        {
+            var d = new Drip { Id = id, Me = id == MyId, Name = NameOf(id) };
+            try
+            {
+                UnhollowerBaseLib.Il2CppReferenceArray<InvItem> items = null;
+                if (d.Me) items = CosmeticsMgr.Instance?.GetDrip();
+                else
+                {
+                    var all = InvMgr.otherPlayerInventories;
+                    if (all != null && all.ContainsKey(id)) items = all[id]?.field_Public_ArrayOf_ObjectNPublicIComparableStDi2InStStUnique_0;
+                }
+                if (items == null) return d;
+                d.Known = true;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    var it = items[i];
+                    if (it == null) continue;
+                    var def = Items.Def(it);
+                    if (def == null || !Outfits.Wearable(def.type) || d.Pieces.Any(p => p.Type == def.type)) continue;
+                    var e = Model.Make(def, it.field_Public_Dictionary_2_String_String_0, it);
+                    d.Pieces.Add(e);
+                    d.Lo += e.Est.Lo; d.Hi += e.Est.Hi;
+                    if (e.Shiny > 0) { d.Shinies++; d.BestShiny = Math.Max(d.BestShiny, e.Shiny); }
+                }
+                d.Pieces.Sort((a, b) => Array.IndexOf(Outfits.Order, a.Type).CompareTo(Array.IndexOf(Outfits.Order, b.Type)));
+            }
+            catch (Exception e) { Plugin.L.LogWarning("drip of " + id + ": " + e.Message); }
+            return d;
+        }
+
+        static string NameOf(ulong id)
+        {
+            string n = null;
+            try { n = SteamworksNative.SteamFriends.GetFriendPersonaName(new SteamworksNative.CSteamID(id)); } catch { }
+            return string.IsNullOrEmpty(n) ? id.ToString(CultureInfo.InvariantCulture) : n;
+        }
+
+        /// Plain text summary, ready to paste in Discord or the Steam chat.
+        public static string Summary(Drip d)
+        {
+            var sb = new StringBuilder();
+            sb.Append(d.Name).Append(" - est. ").Append(d.Text);
+            foreach (var e in d.Pieces) sb.Append("\r\n").Append(Outfits.SlotName(e.Type)).Append(": ").Append(e.Market).Append(" - ").Append(e.Est.Text);
+            return sb.ToString();
+        }
+    }
+
+    public class DripBehaviour : MonoBehaviour
+    {
+        public DripBehaviour(IntPtr ptr) : base(ptr) { }
+
+        internal static bool PanelOpen;
+        static ulong cardFor;           // player clicked in the game's own player list
+        static bool cardLeft;
+        static ulong selected;
+        static Drip card;
+        static float nextRefresh, copiedUntil;
+        static Rect cardRect;
+        static Vector2 scroll;
+        static Behaviour blocked;
+        static CursorLockMode oldLock; static bool oldVisible;
+
+        const float RowH = 74, PieceH = 70;
+
+        /// Called when the game opens its mute / kick window for a player.
+        internal static void Inspect(ulong id, Vector3 at)
+        {
+            if (id == 0) return;
+            Model.Rebuild();
+            cardFor = id;
+            cardLeft = at.x > Screen.width / 2f;
+            card = Drips.Of(id);
+            nextRefresh = Time.unscaledTime + 1.5f;
+        }
+
+        static bool ListOpen()
+        {
+            try { var l = PlayerList.Instance; if (l != null && l.parent != null && l.parent.activeInHierarchy) return true; } catch { }
+            try { var w = PlayerWindow.Instance; if (w != null && w.window != null && w.window.gameObject.activeInHierarchy) return true; } catch { }
+            return false;
+        }
+
+        internal static void Toggle()
+        {
+            PanelOpen = !PanelOpen;
+            try
+            {
+                if (PanelOpen)
+                {
+                    cardFor = 0; card = null; scroll = Vector2.zero;
+                    Model.Rebuild(true);
+                    Drips.Refresh();
+                    selected = Drips.Lobby.Count > 0 ? Drips.Lobby[0].Id : 0;
+                    nextRefresh = Time.unscaledTime + 1.5f;
+                    oldLock = Cursor.lockState; oldVisible = Cursor.visible;
+                }
+                else { Cursor.lockState = oldLock; Cursor.visible = oldVisible; }
+            }
+            catch (Exception e) { Plugin.L.LogWarning("drip toggle: " + e.Message); }
+        }
+
+        /// While the mouse is on our UI the game's own buttons under it must not get the click.
+        static void Block(bool on)
+        {
+            try
+            {
+                if (on && blocked == null)
+                {
+                    var es = UnityEngine.EventSystems.EventSystem.current;
+                    if (es != null) { blocked = es; es.enabled = false; }
+                }
+                else if (!on && blocked != null) { blocked.enabled = true; blocked = null; }
+            }
+            catch { blocked = null; }
+        }
+
+        public void Update()
+        {
+            try
+            {
+                bool typing = GUIUtility.keyboardControl != 0;
+                if (!typing && !ShinyBehaviour.Busy && Input.GetKeyDown(Plugin.DripKey.Value)) Toggle();
+                if (PanelOpen)
+                {
+                    if (Input.GetKeyDown(KeyCode.Escape)) Toggle();
+                    else { Cursor.lockState = CursorLockMode.None; Cursor.visible = true; }
+                }
+                if (cardFor != 0 && !ListOpen()) { cardFor = 0; card = null; }
+
+                bool over = PanelOpen;
+                if (!over && card != null)
+                {
+                    float s = Screen.height / 1080f;
+                    var m = Input.mousePosition;
+                    over = cardRect.Contains(new Vector2(m.x / s, (Screen.height - m.y) / s));
+                }
+                Block(over);
+
+                if ((PanelOpen || cardFor != 0) && Time.unscaledTime >= nextRefresh)
+                {
+                    nextRefresh = Time.unscaledTime + 1.5f;
+                    if (PanelOpen) Drips.Refresh();
+                    if (cardFor != 0) card = Drips.Of(cardFor);
+                }
+            }
+            catch (Exception e) { Plugin.L.LogWarning("drip: " + e.Message); PanelOpen = false; cardFor = 0; card = null; Block(false); }
+        }
+
+        public void OnGUI()
+        {
+            if (!PanelOpen && card == null) return;
+            try
+            {
+                Ui.Init();
+                float s = Screen.height / 1080f;
+                var oldM = GUI.matrix;
+                GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(s, s, 1));
+                float sw = Screen.width / s;
+                if (PanelOpen) DrawPanel(sw);
+                else
+                {
+                    float h = CardHeight(card);
+                    cardRect = new Rect(cardLeft ? 20 : sw - 460, Mathf.Max(24, 540 - h / 2), 440, h);
+                    Ui.Fill(cardRect, Ui.Panel);
+                    DrawCard(new Rect(cardRect.x + 10, cardRect.y + 10, cardRect.width - 20, cardRect.height - 20), card, true);
+                }
+                GUI.matrix = oldM;
+            }
+            catch (Exception e) { Plugin.L.LogWarning("drip gui: " + e); if (PanelOpen) Toggle(); cardFor = 0; card = null; }
+        }
+
+        /// Player names can contain rich text tags; show them as typed.
+        static string Safe(string n) => (n ?? "?").Replace("<", "\u2039").Replace(">", "\u203A");
+
+        [UnhollowerBaseLib.Attributes.HideFromIl2Cpp]
+        static float CardHeight(Drip d) => 20 + 98 + Math.Max(1, d.Pieces.Count) * (PieceH + 6) + 56;
+
+        void DrawPanel(float sw)
+        {
+            var win = new Rect(sw / 2 - 560, 130, 1120, 820);
+            Ui.Fill(win, Ui.Panel);
+            var bar = new Rect(win.x + 12, win.y + 12, win.width - 24, 58);
+            Ui.Fill(bar, Ui.TabBar);
+            GUI.Label(new Rect(bar.x + 18, bar.y, 260, bar.height), "Drip Inspector", Ui.Big);
+            string info = Drips.InLobby
+                ? "<b>" + Drips.Lobby.Count + "</b> player" + (Drips.Lobby.Count == 1 ? "" : "s") + "    lobby drip <color=#5BE35B><b>" + Estimate.Money(Drips.Lobby.Sum(d => d.Mid)) + "</b></color>"
+                : "Join a lobby to see what everyone is wearing";
+            GUI.Label(new Rect(bar.x + 290, bar.y, 480, bar.height), info, Ui.Txt);
+            GUI.Label(new Rect(bar.xMax - 270, bar.y, 200, bar.height), "[" + Plugin.DripKey.Value + "] or Esc to close", Ui.Dim);
+            if (Ui.Close(new Rect(bar.xMax - 50, bar.y + 9, 40, 40))) { Toggle(); return; }
+
+            // players, most valuable drip first
+            var list = new Rect(win.x + 12, bar.yMax + 12, 600, win.yMax - bar.yMax - 24);
+            Ui.Fill(list, Ui.Inner);
+            var area = new Rect(list.x + 10, list.y + 10, list.width - 20, list.height - 20);
+            float contentH = Math.Max(area.height, Drips.Lobby.Count * (RowH + 6));
+            var ev = Event.current;
+            if (ev.type == EventType.ScrollWheel && area.Contains(ev.mousePosition))
+            { scroll.y = Mathf.Clamp(scroll.y + ev.delta.y * 30, 0, contentH - area.height); ev.Use(); }
+            bool inside = area.Contains(ev.mousePosition);
+            scroll = GUI.BeginScrollView(area, scroll, new Rect(0, 0, area.width - 18, contentH));
+            for (int i = 0; i < Drips.Lobby.Count; i++)
+            {
+                var r = new Rect(0, i * (RowH + 6), area.width - 18, RowH);
+                if (r.yMax < scroll.y || r.y > scroll.y + area.height) continue;
+                DrawRow(r, i, Drips.Lobby[i], inside);
+            }
+            GUI.EndScrollView(true);
+
+            var right = new Rect(list.xMax + 12, list.y, win.xMax - list.xMax - 24, list.height);
+            Ui.Fill(right, Ui.Inner);
+            var sel = Drips.Lobby.FirstOrDefault(d => d.Id == selected) ?? Drips.Lobby.FirstOrDefault();
+            if (sel != null) DrawCard(right, sel, false);
+        }
+
+        [UnhollowerBaseLib.Attributes.HideFromIl2Cpp]
+        void DrawRow(Rect r, int i, Drip d, bool inside)
+        {
+            var ev = Event.current;
+            bool hover = inside && r.Contains(ev.mousePosition), sel = d.Id == selected;
+            Ui.Fill(r, hover || sel ? Ui.CellHi : Ui.Cell);
+            Ui.Fill(new Rect(r.x, r.y, 4, r.height), sel ? Ui.Gold : Ui.Blue);
+            GUI.Label(new Rect(r.x + 14, r.y, 34, r.height), "#" + (i + 1), Ui.Dim);
+            GUI.Label(new Rect(r.x + 52, r.y + 8, 210, 28), "<b>" + Safe(d.Name) + "</b>", Ui.Txt);
+            GUI.Label(new Rect(r.x + 52, r.y + 36, 210, 26), (d.Me ? "<color=#7FD3FF>You</color>   " : "") +
+                (!d.Known ? "waiting for items..." : d.Shinies > 0 ? d.Shinies + " shiny, best <color=#F5D02A>" + Model.Shiny(d.BestShiny) + "</color>" : "no shinies"), Ui.Dim);
+            float x = r.x + 262;
+            foreach (var e in d.Pieces)
+            {
+                var b = new Rect(x, r.y + 18, 34, 38);
+                Ui.Fill(b, Ui.Panel); Ui.Frame(b, Ui.Rar(e.Rarity), 2);
+                Ui.Icon(new Rect(b.x + 3, b.y + 3, b.width - 6, b.height - 6), e);
+                x += 38;
+            }
+            GUI.Label(new Rect(r.xMax - 70, r.y, 62, r.height), "<color=" + (d.Mid >= 50 ? "#F5D02A" : "#5BE35B") + "><b>" + (d.Known ? Estimate.Money(d.Mid) : "-") + "</b></color>", Ui.TxtC);
+            if (hover && ev.type == EventType.MouseDown && ev.button == 0) { selected = d.Id; ev.Use(); }
+        }
+
+        /// One player: total on top, then every piece with its shiny and value.
+        [UnhollowerBaseLib.Attributes.HideFromIl2Cpp]
+        void DrawCard(Rect r, Drip d, bool closable)
+        {
+            float x = r.x + 14, w = r.width - 28, y = r.y + 8;
+            GUI.Label(new Rect(x, y, w - (closable ? 50 : 0), 36), Safe(d.Name), Ui.Big);
+            if (closable && Ui.Close(new Rect(r.xMax - 40, r.y, 40, 40))) { cardFor = 0; card = null; return; }
+            y += 38;
+            GUI.Label(new Rect(x, y, w, 18), "ESTIMATED DRIP VALUE", Ui.Head);
+            y += 18;
+            GUI.Label(new Rect(x, y, w * 0.62f, 30), "<size=22><b><color=#5BE35B>" + (d.Known ? d.Text : "-") + "</color></b></size>", Ui.Txt);
+            GUI.Label(new Rect(x + w * 0.62f, y, w * 0.38f, 30), d.Shinies > 0 ? d.Shinies + " shiny, best <color=#F5D02A>" + Model.Shiny(d.BestShiny) + "</color>" : "", Ui.Dim);
+            y += 36;
+
+            if (d.Pieces.Count == 0)
+                GUI.Label(new Rect(x, y, w, PieceH), d.Known ? "Only default clothes" : "The game hasn't received this player's items yet", Ui.DimC);
+            foreach (var e in d.Pieces)
+            {
+                var p = new Rect(x, y, w, PieceH);
+                Ui.Fill(p, Ui.Cell);
+                var b = new Rect(p.x + 8, p.y + 8, PieceH - 16, PieceH - 16);
+                Ui.Fill(b, Ui.Panel); Ui.Frame(b, Ui.Rar(e.Rarity), 2);
+                Ui.Icon(new Rect(b.x + 4, b.y + 4, b.width - 8, b.height - 8), e);
+                float tx = b.xMax + 12, tw = p.xMax - tx - 118;
+                GUI.Label(new Rect(tx, p.y + 4, tw, 22), "<b><color=" + Ui.Hex(e.Rarity) + ">" + e.Name + "</color></b>", Ui.Txt);
+                float cx = tx;
+                if (!string.IsNullOrEmpty(e.Color)) { Ui.Swatch(new Rect(tx, p.y + 29, 12, 12), e.Color); cx += 18; }
+                GUI.Label(new Rect(cx, p.y + 25, tw, 20), (e.Color ?? Outfits.SlotName(e.Type)) + (e.Shiny > 0 ? "   shiny <color=#F5D02A><b>" + Model.Shiny(e.Shiny) + "</b></color>" : ""), Ui.Dim);
+                int own = d.Me ? 0 : Model.All.Count(o => o.Item != null && o.Item.itemdefid == e.Item.itemdefid);
+                string note = e.Shiny > 0 && Values.IsHoliday(e) ? "<color=#F5D02A>Holiday 2021</color>" : "";
+                if (own > 0) note += (note.Length > 0 ? "   " : "") + "you own " + own;
+                GUI.Label(new Rect(tx, p.y + 45, tw, 20), "<size=12>" + note + "</size>", Ui.Dim);
+                GUI.Label(new Rect(p.xMax - 122, p.y, 118, p.height), "<b><color=" + (e.Est.Manual ? "#7FD3FF" : e.Est.Hi >= 50 ? "#F5D02A" : "#5BE35B") + ">" + e.Est.Text + "</color></b>", Ui.TxtC);
+                y += PieceH + 6;
+            }
+
+            float bw = (w - 16) / 3, by = r.yMax - 48;
+            if (GUI.Button(new Rect(x, by, bw, 38), "Inventory", Ui.BtnBlue)) OpenWeb("https://steamcommunity.com/profiles/" + d.Id.ToString(CultureInfo.InvariantCulture) + "/inventory/#1782210");
+            if (GUI.Button(new Rect(x + bw + 8, by, bw, 38), "Profile", Ui.Btn)) OpenWeb("https://steamcommunity.com/profiles/" + d.Id.ToString(CultureInfo.InvariantCulture));
+            if (GUI.Button(new Rect(x + 2 * (bw + 8), by, bw, 38), Time.unscaledTime < copiedUntil ? "Copied" : "Copy", Ui.Btn))
+            { GUIUtility.systemCopyBuffer = Drips.Summary(d); copiedUntil = Time.unscaledTime + 1.5f; }
+        }
+
+        static void OpenWeb(string url)
+        {
+            try
+            {
+                if (SteamworksNative.SteamUtils.IsOverlayEnabled())
+                { SteamworksNative.SteamFriends.ActivateGameOverlayToWebPage(url, SteamworksNative.EActivateGameOverlayToWebPageMode.k_EActivateGameOverlayToWebPageMode_Default); return; }
+            }
+            catch { }
+            Application.OpenURL(url);
         }
     }
 }
