@@ -1,6 +1,6 @@
 # ShinyTools
 
-A better inventory for **Crab Game**. Browse and filter your items, see what your shinies are worth, save full outfits and switch outfits from any lobby.
+A better inventory for **Crab Game**. Browse and filter your items, see what your shinies are worth, save full outfits, switch outfits from any lobby and check what everyone else is wearing.
 
 Made by **Ricki666**.
 
@@ -29,6 +29,13 @@ Made by **Ricki666**.
 
 ![Outfits](docs/outfits.jpg)
 
+**Drip Inspector**
+- Press `F8` in a lobby to see every player, sorted by how much their outfit is worth
+- Click a player to see each piece with its color, shiny, estimated value and how many you own
+- Managing a player from the game's own player list (the three dots) opens their drip next to it
+- Buttons for their Steam inventory and profile, and Copy for a text summary you can paste in Discord
+- Players who just joined can show "waiting for items" until the game receives their cosmetics
+
 **Stats**
 - Crates opened and what came out of them, shiny histogram, your most valuable items
 
@@ -48,10 +55,11 @@ Made by **Ricki666**.
 | --- | --- |
 | `F6` | Open ShinyTools (with the game's Inventory open) |
 | `F7` | Quick outfit menu (menu and lobbies) |
+| `F8` | Drip Inspector |
 | `1`-`9` | Wear an outfit while the quick menu is open |
 | `P` | Try on the hovered or selected item |
 | `R` | Go back to your equipped outfit |
-| `Esc` | Close the quick menu |
+| `Esc` | Close the quick menu or the Drip Inspector |
 
 You can change them in `BepInEx/config/ricki666.shinytools.cfg`.
 
